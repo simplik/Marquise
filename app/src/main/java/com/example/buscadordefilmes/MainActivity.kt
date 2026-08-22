@@ -36,11 +36,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.google.firebase.auth.ktx.auth
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.ktx.firestore
+import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.random.Random
+
+/** Instâncias únicas do Firebase usadas no app inteiro. */
+object FirebaseServices {
+    val auth by lazy { Firebase.auth }
+    val db by lazy { Firebase.firestore }
+}
 
 /* ---------------------------------------------------------
    TEMA — paleta cinema (marquise dourada / platéia escura)
@@ -89,7 +100,6 @@ data class UserProfile(
     val id: String,
     val name: String,
     val email: String,
-    val password: String,
     val bio: String,
     val avatarColorIndex: Int,
 )
@@ -149,12 +159,9 @@ fun formatDate(iso: String): String {
 
 class AppViewModel : ViewModel() {
 
-    val users = mutableStateListOf(
-        UserProfile("u1", "Marina Alves", "marina@mail.com", "123456",
-            "Apaixonada por cinema noir e roteiros bem escritos.", 0),
-        UserProfile("u2", "Thiago Souza", "thiago@mail.com", "123456",
-            "Maratonista de ficção científica. Sempre em busca de um bom plot twist.", 2),
-    )
+    // Lista de perfis, mantida em sincronia em tempo real com o Firestore (coleção "users").
+    val users = mutableStateListOf<UserProfile>()
+    private var usersListener: ListenerRegistration? = null
 
     // Catálogo local: só existe cache de um filme depois que alguém o abre a partir da busca.
     val movies = mutableStateListOf<LocalMovie>()
@@ -164,6 +171,57 @@ class AppViewModel : ViewModel() {
     var currentUserId by mutableStateOf<String?>(null)
     var screen by mutableStateOf<Screen>(Screen.Auth)
     var toast by mutableStateOf<String?>(null)
+    var authLoading by mutableStateOf(false)
+
+    init {
+        // Reage a login/logout, inclusive quando o app abre com uma sessão já ativa.
+        FirebaseServices.auth.addAuthStateListener { firebaseAuth ->
+            val firebaseUser = firebaseAuth.currentUser
+            if (firebaseUser != null) {
+                currentUserId = firebaseUser.uid
+                if (screen == Screen.Auth) screen = Screen.Home
+                startUsersListener()
+            } else {
+                currentUserId = null
+                usersListener?.remove()
+                usersListener = null
+                users.clear()
+            }
+        }
+    }
+
+    private fun startUsersListener() {
+        if (usersListener != null) return
+        usersListener = FirebaseServices.db.collection("users")
+            .addSnapshotListener { snapshot, _ ->
+                if (snapshot == null) return@addSnapshotListener
+                users.clear()
+                for (doc in snapshot.documents) {
+                    users.add(
+                        UserProfile(
+                            id = doc.id,
+                            name = doc.getString("name") ?: "",
+                            email = doc.getString("email") ?: "",
+                            bio = doc.getString("bio") ?: "",
+                            avatarColorIndex = (doc.getLong("avatarColorIndex") ?: 0L).toInt(),
+                        )
+                    )
+                }
+            }
+    }
+
+    private fun friendlyAuthError(e: Exception): String {
+        val msg = e.message ?: ""
+        return when {
+            msg.contains("badly formatted", true) -> "E-mail inválido."
+            msg.contains("already in use", true) -> "Já existe uma conta com esse e-mail."
+            msg.contains("no user record", true) || msg.contains("password is invalid", true) ||
+                msg.contains("INVALID_LOGIN_CREDENTIALS", true) -> "E-mail ou senha incorretos."
+            msg.contains("least 6 characters", true) -> "A senha precisa ter pelo menos 6 caracteres."
+            msg.contains("network", true) -> "Falha de conexão. Verifique sua internet."
+            else -> "Não foi possível concluir. Tente novamente."
+        }
+    }
 
     // Estado da busca TMDb
     var searchQuery by mutableStateOf("")
@@ -187,29 +245,51 @@ class AppViewModel : ViewModel() {
 
     // ---------- AUTH ----------
 
-    fun login(email: String, password: String): String? {
-        val user = users.find { it.email.equals(email.trim(), ignoreCase = true) }
-        if (user == null || user.password != password) return "E-mail ou senha incorretos."
-        currentUserId = user.id
-        screen = Screen.Home
-        return null
+    fun login(email: String, password: String, onError: (String) -> Unit) {
+        if (email.isBlank() || password.isBlank()) {
+            onError("Preencha e-mail e senha.")
+            return
+        }
+        viewModelScope.launch {
+            authLoading = true
+            try {
+                FirebaseServices.auth.signInWithEmailAndPassword(email.trim(), password).await()
+                // o addAuthStateListener cuida de atualizar currentUserId e a tela
+            } catch (e: Exception) {
+                onError(friendlyAuthError(e))
+            } finally {
+                authLoading = false
+            }
+        }
     }
 
-    fun signup(name: String, email: String, password: String, bio: String): String? {
-        if (name.isBlank() || email.isBlank() || password.isBlank()) return "Preencha nome, e-mail e senha."
-        if (users.any { it.email.equals(email.trim(), ignoreCase = true) }) return "Já existe um perfil com esse e-mail."
-        val newUser = UserProfile(
-            id = newId("u"), name = name.trim(), email = email.trim(),
-            password = password, bio = bio.trim(), avatarColorIndex = users.size % AvatarPalette.size,
-        )
-        users.add(newUser)
-        currentUserId = newUser.id
-        screen = Screen.Home
-        return null
+    fun signup(name: String, email: String, password: String, bio: String, onError: (String) -> Unit) {
+        if (name.isBlank() || email.isBlank() || password.isBlank()) {
+            onError("Preencha nome, e-mail e senha.")
+            return
+        }
+        viewModelScope.launch {
+            authLoading = true
+            try {
+                val result = FirebaseServices.auth.createUserWithEmailAndPassword(email.trim(), password).await()
+                val uid = result.user?.uid ?: return@launch
+                val profileData = hashMapOf(
+                    "name" to name.trim(),
+                    "email" to email.trim(),
+                    "bio" to bio.trim(),
+                    "avatarColorIndex" to Random.nextInt(AvatarPalette.size),
+                )
+                FirebaseServices.db.collection("users").document(uid).set(profileData).await()
+            } catch (e: Exception) {
+                onError(friendlyAuthError(e))
+            } finally {
+                authLoading = false
+            }
+        }
     }
 
     fun logout() {
-        currentUserId = null
+        FirebaseServices.auth.signOut()
         screen = Screen.Auth
     }
 
@@ -324,14 +404,23 @@ class AppViewModel : ViewModel() {
     // ---------- PERFIL ----------
 
     fun editProfile(name: String, bio: String, avatarColorIndex: Int) {
-        val index = users.indexOfFirst { it.id == currentUserId }
-        if (index >= 0) {
-            users[index] = users[index].copy(
-                name = name.trim().ifBlank { users[index].name },
-                bio = bio, avatarColorIndex = avatarColorIndex,
-            )
+        val uid = currentUserId ?: return
+        val fallbackName = currentUser?.name ?: ""
+        viewModelScope.launch {
+            try {
+                FirebaseServices.db.collection("users").document(uid)
+                    .update(
+                        mapOf(
+                            "name" to name.trim().ifBlank { fallbackName },
+                            "bio" to bio,
+                            "avatarColorIndex" to avatarColorIndex,
+                        )
+                    ).await()
+                showToast("Perfil atualizado!")
+            } catch (e: Exception) {
+                showToast("Não foi possível atualizar o perfil agora.")
+            }
         }
-        showToast("Perfil atualizado!")
     }
 
     fun avgRating(movieId: Int): Float? {
@@ -547,7 +636,6 @@ fun TopNavBar(vm: AppViewModel, user: UserProfile) {
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             NavIconButton(Icons.Filled.LocalMovies, "Filmes") { vm.screen = Screen.Home }
-            NavIconButton(Icons.Filled.Search, "Buscar") { vm.screen = Screen.Search }
             NavIconButton(Icons.Filled.People, "Perfis") { vm.screen = Screen.Users }
             IconButton(onClick = { vm.screen = Screen.Profile(user.id) }) {
                 Avatar(user, size = 30)
@@ -612,14 +700,23 @@ fun AuthScreen(vm: AppViewModel) {
 
             Button(
                 onClick = {
-                    error = if (mode == "login") vm.login(email, password)
-                    else vm.signup(name, email, password, bio)
+                    error = null
+                    if (mode == "login") {
+                        vm.login(email, password) { error = it }
+                    } else {
+                        vm.signup(name, email, password, bio) { error = it }
+                    }
                 },
+                enabled = !vm.authLoading,
                 colors = ButtonDefaults.buttonColors(containerColor = ColorAccent, contentColor = ColorBg),
                 shape = RoundedCornerShape(6.dp),
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
-                Text(if (mode == "login") "Entrar" else "Criar perfil", fontWeight = FontWeight.Bold)
+                if (vm.authLoading) {
+                    CircularProgressIndicator(color = ColorBg, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Text(if (mode == "login") "Entrar" else "Criar perfil", fontWeight = FontWeight.Bold)
+                }
             }
 
             Spacer(Modifier.height(14.dp))
@@ -637,7 +734,6 @@ fun AuthScreen(vm: AppViewModel) {
                     },
                 )
             }
-            Spacer(Modifier.height(6.dp))
         }
     }
 }

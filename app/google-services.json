@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "91627886777",
+    "project_id": "marquise-efa45",
+    "storage_bucket": "marquise-efa45.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:91627886777:android:4c650a36fe75d07cd62368",
+        "android_client_info": {
+          "package_name": "com.example.buscadordefilmes"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCUcIFG_wddeC0ZoXARFrh4MpwORhPwjqU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
