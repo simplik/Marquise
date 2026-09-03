@@ -6,6 +6,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -17,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.ThumbDown
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -132,6 +136,33 @@ data class WatchEntry(
     val status: WatchStatus,
 )
 
+/** Um filme que o usuário já abriu pela busca, guardado pra ele achar de novo depois. */
+data class SearchHistoryEntry(
+    val movieId: Int,
+    val title: String,
+    val year: Int?,
+    val posterPath: String?,
+    val openedAt: Long,
+)
+
+/** Onde assistir esse filme no Brasil agora (dados do JustWatch, via TMDb). */
+data class WatchProviderInfo(
+    val link: String?,
+    val flatrate: List<TmdbProvider>,
+    val rent: List<TmdbProvider>,
+    val buy: List<TmdbProvider>,
+)
+
+enum class VoteType { LIKE, DISLIKE }
+
+data class ReviewVote(
+    val reviewId: String,
+    val userId: String,
+    val vote: VoteType,
+)
+
+enum class SearchMode { TITLE, DIRECTOR, GENRE, DESCRIPTION_AI }
+
 sealed class Screen {
     object Auth : Screen()
     object Home : Screen()
@@ -163,10 +194,17 @@ class AppViewModel : ViewModel() {
     val users = mutableStateListOf<UserProfile>()
     private var usersListener: ListenerRegistration? = null
 
-    // Catálogo local: só existe cache de um filme depois que alguém o abre a partir da busca.
+    // Catálogo, reviews e status: sincronizados em tempo real com o Firestore.
     val movies = mutableStateListOf<LocalMovie>()
     val reviews = mutableStateListOf<Review>()
     val watchEntries = mutableStateListOf<WatchEntry>()
+    val searchHistory = mutableStateListOf<SearchHistoryEntry>()
+    val reviewVotes = mutableStateListOf<ReviewVote>()
+    private var moviesListener: ListenerRegistration? = null
+    private var reviewsListener: ListenerRegistration? = null
+    private var watchListener: ListenerRegistration? = null
+    private var historyListener: ListenerRegistration? = null
+    private var votesListener: ListenerRegistration? = null
 
     var currentUserId by mutableStateOf<String?>(null)
     var screen by mutableStateOf<Screen>(Screen.Auth)
@@ -181,11 +219,16 @@ class AppViewModel : ViewModel() {
                 currentUserId = firebaseUser.uid
                 if (screen == Screen.Auth) screen = Screen.Home
                 startUsersListener()
+                startCatalogListeners()
             } else {
                 currentUserId = null
-                usersListener?.remove()
-                usersListener = null
-                users.clear()
+                usersListener?.remove(); usersListener = null
+                moviesListener?.remove(); moviesListener = null
+                reviewsListener?.remove(); reviewsListener = null
+                watchListener?.remove(); watchListener = null
+                historyListener?.remove(); historyListener = null
+                votesListener?.remove(); votesListener = null
+                users.clear(); movies.clear(); reviews.clear(); watchEntries.clear(); searchHistory.clear(); reviewVotes.clear()
             }
         }
     }
@@ -210,6 +253,110 @@ class AppViewModel : ViewModel() {
             }
     }
 
+    /** Mantém movies, reviews e watchEntries sempre espelhados com o Firestore, em tempo real. */
+    private fun startCatalogListeners() {
+        if (moviesListener == null) {
+            moviesListener = FirebaseServices.db.collection("movies")
+                .addSnapshotListener { snapshot, _ ->
+                    if (snapshot == null) return@addSnapshotListener
+                    movies.clear()
+                    for (doc in snapshot.documents) {
+                        val tmdbId = doc.id.toIntOrNull() ?: continue
+                        movies.add(
+                            LocalMovie(
+                                tmdbId = tmdbId,
+                                title = doc.getString("title") ?: "",
+                                year = doc.getLong("year")?.toInt(),
+                                genre = doc.getString("genre") ?: "Sem gênero",
+                                director = doc.getString("director") ?: "Não informado",
+                                synopsis = doc.getString("synopsis") ?: "",
+                                posterPath = doc.getString("posterPath"),
+                            )
+                        )
+                    }
+                }
+        }
+        if (reviewsListener == null) {
+            reviewsListener = FirebaseServices.db.collection("reviews")
+                .addSnapshotListener { snapshot, _ ->
+                    if (snapshot == null) return@addSnapshotListener
+                    reviews.clear()
+                    for (doc in snapshot.documents) {
+                        val movieId = doc.getLong("movieId")?.toInt() ?: continue
+                        reviews.add(
+                            Review(
+                                id = doc.id,
+                                movieId = movieId,
+                                userId = doc.getString("userId") ?: "",
+                                rating = doc.getLong("rating")?.toInt() ?: 0,
+                                comment = doc.getString("comment") ?: "",
+                                createdAt = doc.getString("createdAt") ?: "",
+                            )
+                        )
+                    }
+                }
+        }
+        if (watchListener == null) {
+            watchListener = FirebaseServices.db.collection("watchEntries")
+                .addSnapshotListener { snapshot, _ ->
+                    if (snapshot == null) return@addSnapshotListener
+                    watchEntries.clear()
+                    for (doc in snapshot.documents) {
+                        val movieId = doc.getLong("movieId")?.toInt() ?: continue
+                        val status = try {
+                            WatchStatus.valueOf(doc.getString("status") ?: continue)
+                        } catch (e: Exception) {
+                            continue
+                        }
+                        watchEntries.add(WatchEntry(userId = doc.getString("userId") ?: "", movieId = movieId, status = status))
+                    }
+                }
+        }
+        if (votesListener == null) {
+            votesListener = FirebaseServices.db.collection("reviewVotes")
+                .addSnapshotListener { snapshot, _ ->
+                    if (snapshot == null) return@addSnapshotListener
+                    reviewVotes.clear()
+                    for (doc in snapshot.documents) {
+                        val vote = try {
+                            VoteType.valueOf(doc.getString("vote") ?: continue)
+                        } catch (e: Exception) {
+                            continue
+                        }
+                        reviewVotes.add(
+                            ReviewVote(
+                                reviewId = doc.getString("reviewId") ?: continue,
+                                userId = doc.getString("userId") ?: "",
+                                vote = vote,
+                            )
+                        )
+                    }
+                }
+        }
+        if (historyListener == null) {
+            val uid = currentUserId ?: return
+            historyListener = FirebaseServices.db.collection("searchHistory")
+                .whereEqualTo("userId", uid)
+                .addSnapshotListener { snapshot, _ ->
+                    if (snapshot == null) return@addSnapshotListener
+                    searchHistory.clear()
+                    for (doc in snapshot.documents) {
+                        val movieId = doc.getLong("movieId")?.toInt() ?: continue
+                        searchHistory.add(
+                            SearchHistoryEntry(
+                                movieId = movieId,
+                                title = doc.getString("title") ?: "",
+                                year = doc.getLong("year")?.toInt(),
+                                posterPath = doc.getString("posterPath"),
+                                openedAt = doc.getLong("openedAt") ?: 0L,
+                            )
+                        )
+                    }
+                    searchHistory.sortByDescending { it.openedAt }
+                }
+        }
+    }
+
     private fun friendlyAuthError(e: Exception): String {
         val msg = e.message ?: ""
         return when {
@@ -228,9 +375,43 @@ class AppViewModel : ViewModel() {
     val searchResults = mutableStateListOf<TmdbMovieSummary>()
     var searchLoading by mutableStateOf(false)
     var searchError by mutableStateOf<String?>(null)
+    var searchMode by mutableStateOf(SearchMode.TITLE)
+    var directorInfo by mutableStateOf<TmdbPersonDetails?>(null)
+    var aiDescriptionText by mutableStateOf("")
+    var aiError by mutableStateOf<String?>(null)
+    val genres = mutableStateListOf<TmdbGenre>()
+    private var genresLoaded = false
+    var selectedGenreId by mutableStateOf<Int?>(null)
+
+    // Estado das recomendações
+    val recommendations = mutableStateListOf<TmdbMovieSummary>()
+    var recommendationsLoading by mutableStateOf(false)
+    var recommendationsError by mutableStateOf<String?>(null)
+    var homeTab by mutableStateOf("catalogo") // "catalogo" | "recomendados"
 
     // Estado de carregamento de detalhes de um filme específico
     var movieDetailLoading by mutableStateOf(false)
+
+    // Onde assistir: buscado sob demanda (não é salvo no Firestore, pois muda com o tempo).
+    val watchProviders = mutableStateMapOf<Int, WatchProviderInfo?>()
+
+    fun loadWatchProviders(movieId: Int) {
+        if (watchProviders.containsKey(movieId)) return
+        viewModelScope.launch {
+            try {
+                val response = TmdbClient.api.getWatchProviders(movieId)
+                val br = response.results?.get("BR")
+                watchProviders[movieId] = if (br == null) null else WatchProviderInfo(
+                    link = br.link,
+                    flatrate = br.flatrate ?: emptyList(),
+                    rent = br.rent ?: emptyList(),
+                    buy = br.buy ?: emptyList(),
+                )
+            } catch (e: Exception) {
+                watchProviders[movieId] = null
+            }
+        }
+    }
 
     val currentUser: UserProfile?
         get() = users.find { it.id == currentUserId }
@@ -320,7 +501,196 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    /** Garante que o filme está em cache local, buscando detalhes na TMDb se necessário. */
+    /** Busca filmes dirigidos pela pessoa cujo nome mais se aproxima da consulta. */
+    fun searchByDirector(query: String) {
+        if (query.isBlank()) {
+            searchResults.clear()
+            directorInfo = null
+            searchError = null
+            return
+        }
+        viewModelScope.launch {
+            searchLoading = true
+            searchError = null
+            try {
+                val personResponse = TmdbClient.api.searchPerson(query)
+                val person = personResponse.results.firstOrNull { it.known_for_department.equals("Directing", true) }
+                    ?: personResponse.results.firstOrNull()
+                searchResults.clear()
+                if (person != null) {
+                    directorInfo = try {
+                        TmdbClient.api.getPersonDetails(person.id)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    val credits = TmdbClient.api.getPersonMovieCredits(person.id)
+                    val directed = credits.crew?.filter { it.job == "Director" } ?: emptyList()
+                    searchResults.addAll(
+                        directed.distinctBy { it.id }.map {
+                            TmdbMovieSummary(it.id, it.title, it.release_date, it.poster_path, it.overview)
+                        }
+                    )
+                } else {
+                    directorInfo = null
+                }
+            } catch (e: Exception) {
+                directorInfo = null
+                searchError = "Não foi possível buscar agora. Verifique sua internet e sua chave de API."
+            } finally {
+                searchLoading = false
+            }
+        }
+    }
+
+    fun loadGenresIfNeeded() {
+        if (genresLoaded) return
+        viewModelScope.launch {
+            try {
+                val response = TmdbClient.api.getGenres()
+                genres.clear()
+                genres.addAll(response.genres)
+                genresLoaded = true
+            } catch (e: Exception) {
+                // silencioso: os chips de gênero simplesmente não aparecem
+            }
+        }
+    }
+
+    fun searchByGenre(genreId: Int) {
+        selectedGenreId = genreId
+        viewModelScope.launch {
+            searchLoading = true
+            searchError = null
+            try {
+                val response = TmdbClient.api.discoverByGenre(genreId)
+                searchResults.clear()
+                searchResults.addAll(response.results)
+            } catch (e: Exception) {
+                searchError = "Não foi possível buscar agora. Verifique sua internet e sua chave de API."
+            } finally {
+                searchLoading = false
+            }
+        }
+    }
+
+    /**
+     * Busca por descrição, assistida por IA (gratuita, via Gemini): manda o que o usuário
+     * lembra (cenas, atores, época, trama) e recebe títulos prováveis. Cada sugestão é então
+     * confirmada na TMDb pra vir com dados reais (pôster, ano certo, id) — a IA só aponta o caminho.
+     */
+    fun searchByDescription(description: String) {
+        if (description.isBlank()) {
+            searchResults.clear()
+            aiError = null
+            return
+        }
+        viewModelScope.launch {
+            searchLoading = true
+            aiError = null
+            searchError = null
+            searchResults.clear()
+            try {
+                val systemPrompt = """
+                    Você ajuda a identificar filmes a partir de descrições vagas ou parciais dadas por alguém que esqueceu o nome (cenas específicas, atores, época aproximada, trama, etc).
+                    Responda com um array JSON de filmes reais que existem de verdade, no formato:
+                    [{"title":"Nome do Filme","year":2010,"reason":"breve motivo em português, uma frase curta"}]
+                    Sugira entre 3 e 6 filmes, do mais provável para o menos provável, com base na descrição.
+                    Se não souber o ano ao certo, use null no campo year. Não invente filmes que não existem.
+                """.trimIndent()
+
+                val request = GeminiRequest(
+                    contents = listOf(GeminiContent(parts = listOf(GeminiPart(description)))),
+                    systemInstruction = GeminiContent(parts = listOf(GeminiPart(systemPrompt))),
+                    generationConfig = GeminiGenerationConfig(responseMimeType = "application/json"),
+                )
+                val response = GeminiClient.api.generateContent(request)
+                val rawText = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text ?: "[]"
+
+                val guesses: List<AiMovieGuess> = try {
+                    val type = object : com.google.gson.reflect.TypeToken<List<AiMovieGuess>>() {}.type
+                    com.google.gson.Gson().fromJson(rawText, type)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+
+                // Confirma cada palpite na TMDb, pra trazer pôster e dados reais.
+                for (guess in guesses.take(6)) {
+                    try {
+                        val tmdbResponse = TmdbClient.api.searchMovies(guess.title)
+                        val bestMatch = if (guess.year != null) {
+                            tmdbResponse.results.firstOrNull { it.release_date?.take(4)?.toIntOrNull() == guess.year }
+                                ?: tmdbResponse.results.firstOrNull()
+                        } else {
+                            tmdbResponse.results.firstOrNull()
+                        }
+                        if (bestMatch != null && searchResults.none { it.id == bestMatch.id }) {
+                            searchResults.add(bestMatch)
+                        }
+                    } catch (e: Exception) {
+                        // uma sugestão falhar não deve derrubar as outras
+                    }
+                }
+
+                if (searchResults.isEmpty()) {
+                    aiError = "A IA não encontrou nenhum filme correspondente. Tente descrever com mais detalhes."
+                }
+            } catch (e: Exception) {
+                aiError = "Não foi possível buscar com IA agora. Verifique sua internet e sua chave do Gemini."
+            } finally {
+                searchLoading = false
+            }
+        }
+    }
+
+
+    fun loadRecommendations() {
+        val likedMovieIds = reviews
+            .filter { it.userId == currentUserId && it.rating >= 3 }
+            .map { it.movieId }
+            .distinct()
+
+        if (likedMovieIds.isEmpty()) {
+            recommendations.clear()
+            recommendationsError = null
+            return
+        }
+
+        val alreadyMine = movies.filter { statusFor(it.tmdbId) != null || myReviewFor(it.tmdbId) != null }
+            .map { it.tmdbId }.toSet()
+
+        viewModelScope.launch {
+            recommendationsLoading = true
+            recommendationsError = null
+            try {
+                val scoreByMovie = mutableMapOf<Int, Int>()
+                val summaryByMovie = mutableMapOf<Int, TmdbMovieSummary>()
+                for (movieId in likedMovieIds.take(6)) {
+                    try {
+                        val response = TmdbClient.api.getRecommendations(movieId)
+                        for (result in response.results) {
+                            if (result.id in alreadyMine) continue
+                            scoreByMovie[result.id] = (scoreByMovie[result.id] ?: 0) + 1
+                            summaryByMovie[result.id] = result
+                        }
+                    } catch (e: Exception) {
+                        // um filme falhar não deve derrubar as recomendações dos outros
+                    }
+                }
+                val ranked = scoreByMovie.entries.sortedByDescending { it.value }.mapNotNull { summaryByMovie[it.key] }
+                recommendations.clear()
+                recommendations.addAll(ranked.take(16))
+                if (recommendations.isEmpty()) {
+                    recommendationsError = "Não encontramos recomendações novas por enquanto. Avalie mais alguns filmes."
+                }
+            } catch (e: Exception) {
+                recommendationsError = "Não foi possível carregar recomendações agora."
+            } finally {
+                recommendationsLoading = false
+            }
+        }
+    }
+
+    /** Garante que o filme está salvo no Firestore, buscando detalhes na TMDb se necessário. */
     fun ensureMovieCached(tmdbId: Int) {
         if (movies.any { it.tmdbId == tmdbId }) return
         viewModelScope.launch {
@@ -328,16 +698,16 @@ class AppViewModel : ViewModel() {
             try {
                 val details = TmdbClient.api.getMovieDetails(tmdbId)
                 val director = details.credits?.crew?.firstOrNull { it.job == "Director" }?.name ?: "Não informado"
-                val local = LocalMovie(
-                    tmdbId = details.id,
-                    title = details.title,
-                    year = details.release_date?.take(4)?.toIntOrNull(),
-                    genre = details.genres?.firstOrNull()?.name ?: "Sem gênero",
-                    director = director,
-                    synopsis = details.overview?.ifBlank { "Sem sinopse disponível." } ?: "Sem sinopse disponível.",
-                    posterPath = details.poster_path,
+                val data = hashMapOf(
+                    "title" to details.title,
+                    "year" to details.release_date?.take(4)?.toIntOrNull(),
+                    "genre" to (details.genres?.firstOrNull()?.name ?: "Sem gênero"),
+                    "director" to director,
+                    "synopsis" to (details.overview?.ifBlank { "Sem sinopse disponível." } ?: "Sem sinopse disponível."),
+                    "posterPath" to details.poster_path,
                 )
-                if (movies.none { it.tmdbId == local.tmdbId }) movies.add(local)
+                // Não precisa adicionar manualmente à lista: o listener do Firestore atualiza `movies` sozinho.
+                FirebaseServices.db.collection("movies").document(tmdbId.toString()).set(data).await()
             } catch (e: Exception) {
                 showToast("Não foi possível carregar esse filme agora.")
             } finally {
@@ -347,20 +717,29 @@ class AppViewModel : ViewModel() {
     }
 
     fun openMovieFromSearch(summary: TmdbMovieSummary) {
-        if (movies.none { it.tmdbId == summary.id }) {
-            val quick = LocalMovie(
-                tmdbId = summary.id,
-                title = summary.title,
-                year = summary.release_date?.take(4)?.toIntOrNull(),
-                genre = "Sem gênero",
-                director = "Carregando...",
-                synopsis = summary.overview?.ifBlank { "Sem sinopse disponível." } ?: "Sem sinopse disponível.",
-                posterPath = summary.poster_path,
-            )
-            movies.add(quick)
-        }
         screen = Screen.MovieDetail(summary.id)
-        ensureMovieCached(summary.id) // recarrega com detalhes completos (diretor, gênero certo)
+        ensureMovieCached(summary.id) // busca os detalhes reais e SALVA no Firestore (a tela mostra loading enquanto isso)
+        recordSearchHistory(summary.id, summary.title, summary.release_date?.take(4)?.toIntOrNull(), summary.poster_path)
+    }
+
+    fun openMovieFromHistory(entry: SearchHistoryEntry) {
+        screen = Screen.MovieDetail(entry.movieId)
+        ensureMovieCached(entry.movieId)
+    }
+
+    private fun recordSearchHistory(movieId: Int, title: String, year: Int?, posterPath: String?) {
+        val uid = currentUserId ?: return
+        viewModelScope.launch {
+            try {
+                val data = hashMapOf(
+                    "userId" to uid, "movieId" to movieId, "title" to title,
+                    "year" to year, "posterPath" to posterPath, "openedAt" to System.currentTimeMillis(),
+                )
+                FirebaseServices.db.collection("searchHistory").document("${uid}_${movieId}").set(data).await()
+            } catch (e: Exception) {
+                // histórico não é crítico: falha aqui não deve travar a navegação
+            }
+        }
     }
 
     // ---------- STATUS (Já vi / Quero ver) ----------
@@ -369,15 +748,21 @@ class AppViewModel : ViewModel() {
         watchEntries.find { it.movieId == movieId && it.userId == currentUserId }?.status
 
     fun setStatus(movieId: Int, status: WatchStatus) {
-        val index = watchEntries.indexOfFirst { it.movieId == movieId && it.userId == currentUserId }
-        if (index >= 0) {
-            if (watchEntries[index].status == status) {
-                watchEntries.removeAt(index) // clicar de novo remove o status
-                return
+        val uid = currentUserId ?: return
+        val docId = "${uid}_${movieId}"
+        val current = statusFor(movieId)
+        viewModelScope.launch {
+            try {
+                if (current == status) {
+                    // clicar de novo no mesmo status remove a marcação
+                    FirebaseServices.db.collection("watchEntries").document(docId).delete().await()
+                } else {
+                    val data = hashMapOf("userId" to uid, "movieId" to movieId, "status" to status.name)
+                    FirebaseServices.db.collection("watchEntries").document(docId).set(data).await()
+                }
+            } catch (e: Exception) {
+                showToast("Não foi possível atualizar agora.")
             }
-            watchEntries[index] = watchEntries[index].copy(status = status)
-        } else {
-            watchEntries.add(WatchEntry(currentUserId ?: "", movieId, status))
         }
     }
 
@@ -387,18 +772,59 @@ class AppViewModel : ViewModel() {
         reviews.find { it.movieId == movieId && it.userId == currentUserId }
 
     fun saveReview(movieId: Int, rating: Int, comment: String) {
-        val existingIndex = reviews.indexOfFirst { it.movieId == movieId && it.userId == currentUserId }
-        if (existingIndex >= 0) {
-            reviews[existingIndex] = reviews[existingIndex].copy(rating = rating, comment = comment, createdAt = todayString())
-        } else {
-            reviews.add(Review(newId("r"), movieId, currentUserId ?: "", rating, comment, todayString()))
+        val uid = currentUserId ?: return
+        val docId = "${movieId}_${uid}"
+        viewModelScope.launch {
+            try {
+                val data = hashMapOf(
+                    "movieId" to movieId,
+                    "userId" to uid,
+                    "rating" to rating,
+                    "comment" to comment,
+                    "createdAt" to todayString(),
+                )
+                FirebaseServices.db.collection("reviews").document(docId).set(data).await()
+                showToast("Review salva!")
+            } catch (e: Exception) {
+                showToast("Não foi possível salvar a review agora.")
+            }
         }
-        showToast("Review salva!")
     }
 
     fun deleteReview(reviewId: String) {
-        reviews.removeAll { it.id == reviewId }
-        showToast("Review removida.")
+        viewModelScope.launch {
+            try {
+                FirebaseServices.db.collection("reviews").document(reviewId).delete().await()
+                showToast("Review removida.")
+            } catch (e: Exception) {
+                showToast("Não foi possível remover agora.")
+            }
+        }
+    }
+
+    // ---------- VOTOS (like/dislike) EM REVIEWS ----------
+
+    fun likeCount(reviewId: String) = reviewVotes.count { it.reviewId == reviewId && it.vote == VoteType.LIKE }
+    fun dislikeCount(reviewId: String) = reviewVotes.count { it.reviewId == reviewId && it.vote == VoteType.DISLIKE }
+    fun myVote(reviewId: String): VoteType? =
+        reviewVotes.find { it.reviewId == reviewId && it.userId == currentUserId }?.vote
+
+    fun setVote(reviewId: String, vote: VoteType) {
+        val uid = currentUserId ?: return
+        val docId = "${reviewId}_${uid}"
+        val current = myVote(reviewId)
+        viewModelScope.launch {
+            try {
+                if (current == vote) {
+                    FirebaseServices.db.collection("reviewVotes").document(docId).delete().await()
+                } else {
+                    val data = hashMapOf("reviewId" to reviewId, "userId" to uid, "vote" to vote.name)
+                    FirebaseServices.db.collection("reviewVotes").document(docId).set(data).await()
+                }
+            } catch (e: Exception) {
+                showToast("Não foi possível registrar seu voto agora.")
+            }
+        }
     }
 
     // ---------- PERFIL ----------
@@ -744,38 +1170,120 @@ fun AuthScreen(vm: AppViewModel) {
 
 @Composable
 fun HomeScreen(vm: AppViewModel) {
+    // Catálogo pessoal de verdade: só filmes que EU marquei (já vi / quero ver) ou avaliei.
+    // Filmes só abertos pela busca não entram aqui — esses ficam no histórico de pesquisa.
+    val myMovies = vm.movies.filter { movie ->
+        vm.statusFor(movie.tmdbId) != null || vm.reviews.any { it.movieId == movie.tmdbId && it.userId == vm.currentUserId }
+    }
+
+    LaunchedEffect(vm.homeTab) {
+        if (vm.homeTab == "recomendados") vm.loadRecommendations()
+    }
+
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Seu catálogo", color = ColorAccent, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+            Text(
+                if (vm.homeTab == "catalogo") "Seu catálogo" else "Recomendados pra você",
+                color = ColorAccent, fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+            )
             Button(
                 onClick = { vm.screen = Screen.Search },
                 colors = ButtonDefaults.buttonColors(containerColor = ColorAccent, contentColor = ColorBg),
                 shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             ) {
                 Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Buscar filme", fontSize = 13.sp)
+                Text("Buscar", fontSize = 13.sp)
             }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HomeTabChip("Catálogo", vm.homeTab == "catalogo") { vm.homeTab = "catalogo" }
+            HomeTabChip("Recomendados", vm.homeTab == "recomendados") { vm.homeTab = "recomendados" }
         }
         Spacer(Modifier.height(16.dp))
 
-        if (vm.movies.isEmpty()) {
-            Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Seu catálogo está vazio.", color = ColorMuted, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(4.dp))
-                    Text("Toque em \"Buscar filme\" para encontrar e marcar filmes.", color = ColorMuted, fontSize = 12.sp, textAlign = TextAlign.Center)
+        if (vm.homeTab == "catalogo") {
+            if (myMovies.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Seu catálogo está vazio.", color = ColorMuted, textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(4.dp))
+                        Text("Marque \"Já vi\" ou \"Quero ver\" em algum filme para ele aparecer aqui.", color = ColorMuted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                    }
                 }
-            }
-        } else {
-            LazyVerticalGrid(columns = GridCells.Fixed(2), verticalArrangement = Arrangement.spacedBy(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                items(vm.movies) { movie ->
-                    MovieCard(movie, vm.avgRating(movie.tmdbId), vm.reviews.count { it.movieId == movie.tmdbId }, vm.statusFor(movie.tmdbId)) {
-                        vm.screen = Screen.MovieDetail(movie.tmdbId)
+            } else {
+                LazyVerticalGrid(columns = GridCells.Fixed(2), verticalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    items(myMovies) { movie ->
+                        MovieCard(movie, vm.avgRating(movie.tmdbId), vm.reviews.count { it.movieId == movie.tmdbId }, vm.statusFor(movie.tmdbId)) {
+                            vm.screen = Screen.MovieDetail(movie.tmdbId)
+                        }
                     }
                 }
             }
+        } else {
+            when {
+                vm.recommendationsLoading -> {
+                    Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = ColorAccent)
+                    }
+                }
+                vm.recommendationsError != null -> {
+                    Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
+                        Text(vm.recommendationsError!!, color = ColorMuted, textAlign = TextAlign.Center)
+                    }
+                }
+                vm.recommendations.isEmpty() -> {
+                    Box(Modifier.fillMaxWidth().padding(top = 60.dp), contentAlignment = Alignment.Center) {
+                        Text("Avalie algum filme com 3 estrelas ou mais para receber recomendações baseadas no seu gosto.", color = ColorMuted, textAlign = TextAlign.Center)
+                    }
+                }
+                else -> {
+                    Text("Baseado em gênero, elenco e direção dos filmes que você curtiu", color = ColorMuted, fontSize = 11.sp, modifier = Modifier.padding(bottom = 10.dp))
+                    LazyVerticalGrid(columns = GridCells.Fixed(2), verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(vm.recommendations) { result ->
+                            RecommendationCard(result) { vm.openMovieFromSearch(result) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun HomeTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(if (selected) ColorAccent else ColorSurface2)
+            .border(1.dp, if (selected) ColorAccent else ColorLine, RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Text(label, color = if (selected) ColorBg else ColorText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun RecommendationCard(result: TmdbMovieSummary, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(ColorSurface)
+            .border(1.dp, ColorLine, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+    ) {
+        MoviePoster("Sem gênero".let { result.title }, "Sem gênero", result.poster_path, modifier = Modifier.fillMaxWidth().height(160.dp))
+        Column(Modifier.padding(10.dp)) {
+            Text(result.title, color = ColorText, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
+            Text(result.release_date?.take(4) ?: "—", color = ColorMuted, fontSize = 10.sp)
         }
     }
 }
@@ -822,9 +1330,16 @@ fun MovieCard(movie: LocalMovie, avg: Float?, reviewCount: Int, status: WatchSta
 
 @Composable
 fun SearchScreen(vm: AppViewModel) {
-    LaunchedEffect(vm.searchQuery) {
+    LaunchedEffect(Unit) { vm.loadGenresIfNeeded() }
+
+    LaunchedEffect(vm.searchQuery, vm.searchMode) {
+        if (vm.searchMode == SearchMode.GENRE || vm.searchMode == SearchMode.DESCRIPTION_AI) return@LaunchedEffect
         delay(400) // debounce: espera parar de digitar antes de buscar
-        vm.searchMovies(vm.searchQuery)
+        when (vm.searchMode) {
+            SearchMode.TITLE -> vm.searchMovies(vm.searchQuery)
+            SearchMode.DIRECTOR -> vm.searchByDirector(vm.searchQuery)
+            else -> {}
+        }
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -835,21 +1350,99 @@ fun SearchScreen(vm: AppViewModel) {
             Text("Buscar filme", color = ColorAccent, fontWeight = FontWeight.Bold, fontSize = 20.sp)
         }
 
-        OutlinedTextField(
-            value = vm.searchQuery,
-            onValueChange = { vm.updateSearchQuery(it) },
-            placeholder = { Text("Digite o nome de um filme...", color = ColorMuted) },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = ColorMuted) },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = ColorAccent, unfocusedBorderColor = ColorLine,
-                focusedContainerColor = ColorSurface2, unfocusedContainerColor = ColorSurface2,
-                focusedTextColor = ColorText, unfocusedTextColor = ColorText,
-            ),
-            shape = RoundedCornerShape(6.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 14.dp),
+        ) {
+            SearchModeChip("Título", vm.searchMode == SearchMode.TITLE) {
+                vm.searchMode = SearchMode.TITLE
+                vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
+            }
+            SearchModeChip("Diretor", vm.searchMode == SearchMode.DIRECTOR) {
+                vm.searchMode = SearchMode.DIRECTOR
+                vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
+            }
+            SearchModeChip("Gênero", vm.searchMode == SearchMode.GENRE) {
+                vm.searchMode = SearchMode.GENRE
+                vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
+            }
+            SearchModeChip("Descrição (IA)", vm.searchMode == SearchMode.DESCRIPTION_AI) {
+                vm.searchMode = SearchMode.DESCRIPTION_AI
+                vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
+            }
+        }
+
+        when (vm.searchMode) {
+            SearchMode.GENRE -> {
+                if (vm.genres.isNotEmpty()) {
+                    GenreGrid(vm)
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+            SearchMode.DESCRIPTION_AI -> {
+                Text(
+                    "Descreva o que você lembra: atores, época, cenas, cor do pôster, trama...",
+                    color = ColorMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp),
+                )
+                OutlinedTextField(
+                    value = vm.aiDescriptionText,
+                    onValueChange = { vm.aiDescriptionText = it },
+                    placeholder = { Text("Ex: um filme dos anos 90, o ator principal era detetive e no final descobre que...", color = ColorMuted) },
+                    minLines = 3,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ColorAccent, unfocusedBorderColor = ColorLine,
+                        focusedContainerColor = ColorSurface2, unfocusedContainerColor = ColorSurface2,
+                        focusedTextColor = ColorText, unfocusedTextColor = ColorText,
+                    ),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { vm.searchByDescription(vm.aiDescriptionText) },
+                    enabled = vm.aiDescriptionText.isNotBlank() && !vm.searchLoading,
+                    colors = ButtonDefaults.buttonColors(containerColor = ColorAccent, contentColor = ColorBg),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Buscar com IA")
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Sugestões geradas por IA a partir do que você descreveu — podem não ser exatas.",
+                    color = ColorMuted, fontSize = 10.sp,
+                )
+            }
+            else -> {
+                OutlinedTextField(
+                    value = vm.searchQuery,
+                    onValueChange = { vm.updateSearchQuery(it) },
+                    placeholder = {
+                        Text(
+                            if (vm.searchMode == SearchMode.DIRECTOR) "Digite o nome de um diretor..." else "Digite o nome de um filme...",
+                            color = ColorMuted,
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = ColorMuted) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ColorAccent, unfocusedBorderColor = ColorLine,
+                        focusedContainerColor = ColorSurface2, unfocusedContainerColor = ColorSurface2,
+                        focusedTextColor = ColorText, unfocusedTextColor = ColorText,
+                    ),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
+
+        if (vm.searchMode == SearchMode.DIRECTOR && vm.directorInfo != null && !vm.searchLoading) {
+            DirectorCard(vm.directorInfo!!)
+            Spacer(Modifier.height(16.dp))
+        }
 
         when {
             vm.searchLoading -> {
@@ -857,12 +1450,34 @@ fun SearchScreen(vm: AppViewModel) {
                     CircularProgressIndicator(color = ColorAccent)
                 }
             }
+            vm.searchMode == SearchMode.DESCRIPTION_AI && vm.aiError != null -> {
+                Text(vm.aiError!!, color = ColorAccent2, fontSize = 13.sp)
+            }
             vm.searchError != null -> {
                 Text(vm.searchError!!, color = ColorAccent2, fontSize = 13.sp)
             }
-            vm.searchQuery.isBlank() -> {
-                Box(Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center) {
-                    Text("Digite algo para buscar no catálogo da TMDb.", color = ColorMuted, textAlign = TextAlign.Center)
+            vm.searchMode == SearchMode.DESCRIPTION_AI && vm.searchResults.isEmpty() -> {
+                Box(Modifier.fillMaxWidth().padding(top = 20.dp), contentAlignment = Alignment.Center) {
+                    Text("Descreva o filme acima e toque em \"Buscar com IA\".", color = ColorMuted, textAlign = TextAlign.Center)
+                }
+            }
+            vm.searchMode != SearchMode.GENRE && vm.searchMode != SearchMode.DESCRIPTION_AI && vm.searchQuery.isBlank() -> {
+                if (vm.searchHistory.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center) {
+                        Text("Digite algo para buscar no catálogo da TMDb.", color = ColorMuted, textAlign = TextAlign.Center)
+                    }
+                } else {
+                    Text("Pesquisas recentes", color = ColorAccent, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 10.dp))
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(vm.searchHistory) { entry ->
+                            SearchHistoryRow(entry) { vm.openMovieFromHistory(entry) }
+                        }
+                    }
+                }
+            }
+            vm.searchMode == SearchMode.GENRE && vm.selectedGenreId == null -> {
+                Box(Modifier.fillMaxWidth().padding(top = 20.dp), contentAlignment = Alignment.Center) {
+                    Text("Escolha um gênero acima.", color = ColorMuted, textAlign = TextAlign.Center)
                 }
             }
             vm.searchResults.isEmpty() -> {
@@ -874,6 +1489,110 @@ fun SearchScreen(vm: AppViewModel) {
                         SearchResultRow(result) { vm.openMovieFromSearch(result) }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(if (selected) ColorAccent else ColorSurface2)
+            .border(1.dp, if (selected) ColorAccent else ColorLine, RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    ) {
+        Text(label, color = if (selected) ColorBg else ColorText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+fun DirectorCard(info: TmdbPersonDetails) {
+    var expanded by remember(info.id) { mutableStateOf(false) }
+    val photoUrl = tmdbProfileUrl(info.profile_path)
+    val bio = info.biography?.trim().orEmpty()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(ColorSurface)
+            .border(1.dp, ColorLine, RoundedCornerShape(10.dp))
+            .padding(14.dp),
+    ) {
+        if (photoUrl != null) {
+            AsyncImage(
+                model = photoUrl, contentDescription = info.name, contentScale = ContentScale.Crop,
+                modifier = Modifier.size(width = 72.dp, height = 96.dp).clip(RoundedCornerShape(8.dp)),
+            )
+        } else {
+            Box(
+                modifier = Modifier.size(width = 72.dp, height = 96.dp).clip(RoundedCornerShape(8.dp)).background(ColorSurface2),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Person, contentDescription = null, tint = ColorMuted, modifier = Modifier.size(28.dp))
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(info.name, color = ColorText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            if (!info.place_of_birth.isNullOrBlank() || !info.birthday.isNullOrBlank()) {
+                Text(
+                    listOfNotNull(info.birthday, info.place_of_birth).joinToString(" · "),
+                    color = ColorMuted, fontSize = 11.sp,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            if (bio.isBlank()) {
+                Text("Sem biografia disponível.", color = ColorMuted, fontSize = 12.sp)
+            } else {
+                Text(
+                    bio, color = ColorText.copy(alpha = 0.85f), fontSize = 12.sp, lineHeight = 17.sp,
+                    maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+                if (bio.length > 160) {
+                    Text(
+                        if (expanded) "ver menos" else "ver mais",
+                        color = ColorAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { expanded = !expanded }.padding(top = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GenreGrid(vm: AppViewModel) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.heightIn(max = 260.dp),
+    ) {
+        items(vm.genres) { g ->
+            val selected = vm.selectedGenreId == g.id
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) ColorAccent else ColorSurface)
+                    .border(1.dp, if (selected) ColorAccent else ColorLine, RoundedCornerShape(8.dp))
+                    .clickable { vm.searchByGenre(g.id) }
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(g.name, color = if (selected) ColorBg else ColorText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            }
+        }
+        // Espaço reservado invisível: se a quantidade de gêneros for ímpar, mantém a última linha simétrica
+        // sem precisar inventar um gênero falso que não existe na TMDb.
+        if (vm.genres.size % 2 != 0) {
+            item {
+                Spacer(Modifier.fillMaxWidth())
             }
         }
     }
@@ -903,6 +1622,31 @@ fun SearchResultRow(result: TmdbMovieSummary, onClick: () -> Unit) {
                 Text(result.overview, color = ColorMuted, fontSize = 11.sp, maxLines = 2)
             }
         }
+    }
+}
+
+@Composable
+fun SearchHistoryRow(entry: SearchHistoryEntry, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(ColorSurface)
+            .border(1.dp, ColorLine, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MoviePoster(
+            entry.title, "Sem gênero", entry.posterPath,
+            modifier = Modifier.size(width = 44.dp, height = 62.dp).clip(RoundedCornerShape(6.dp)),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(entry.title, color = ColorText, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text(entry.year?.toString() ?: "Ano desconhecido", color = ColorMuted, fontSize = 12.sp)
+        }
+        Icon(Icons.Filled.History, contentDescription = null, tint = ColorMuted, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -975,6 +1719,8 @@ fun MovieDetailScreen(vm: AppViewModel, movieId: Int) {
             }
 
             Spacer(Modifier.height(20.dp))
+            WatchProvidersSection(vm, movieId)
+            Spacer(Modifier.height(20.dp))
 
             // Bloco de review do usuário atual
             if (myStatus != WatchStatus.WATCHED && myReview == null) {
@@ -1043,6 +1789,7 @@ fun MovieDetailScreen(vm: AppViewModel, movieId: Int) {
                         StarsDisplay(myReview.rating.toFloat())
                         Spacer(Modifier.height(6.dp))
                         Text(myReview.comment, color = ColorText.copy(alpha = 0.9f), fontSize = 13.5.sp, lineHeight = 19.sp)
+                        VoteRow(vm, myReview.id)
                     }
                 }
             }
@@ -1063,7 +1810,7 @@ fun MovieDetailScreen(vm: AppViewModel, movieId: Int) {
             items(otherReviews) { r ->
                 val author = vm.users.find { it.id == r.userId }
                 if (author != null) {
-                    ReviewRow(author, r) { vm.screen = Screen.Profile(author.id) }
+                    ReviewRow(vm, author, r) { vm.screen = Screen.Profile(author.id) }
                 }
             }
         }
@@ -1089,7 +1836,96 @@ fun StatusChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVec
 }
 
 @Composable
-fun ReviewRow(author: UserProfile, review: Review, onAuthorClick: () -> Unit) {
+fun WatchProvidersSection(vm: AppViewModel, movieId: Int) {
+    LaunchedEffect(movieId) { vm.loadWatchProviders(movieId) }
+
+    val hasLoaded = vm.watchProviders.containsKey(movieId)
+    val info = vm.watchProviders[movieId]
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+
+    if (!hasLoaded) return // ainda carregando: não mostra nada pra não "piscar" um estado vazio
+
+    val hasAnything = info != null && (info.flatrate.isNotEmpty() || info.rent.isNotEmpty() || info.buy.isNotEmpty())
+
+    Column {
+        Text("ONDE ASSISTIR", color = ColorMuted, fontSize = 11.sp, letterSpacing = 0.5.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        if (!hasAnything) {
+            Text("Não encontramos esse filme em nenhum streaming no Brasil no momento.", color = ColorMuted, fontSize = 13.sp)
+        } else {
+            if (info!!.flatrate.isNotEmpty()) ProviderRow("Streaming", info.flatrate)
+            if (info.rent.isNotEmpty()) ProviderRow("Alugar", info.rent)
+            if (info.buy.isNotEmpty()) ProviderRow("Comprar", info.buy)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Dados fornecidos por JustWatch" + if (info.link != null) " · ver mais opções" else "",
+                color = ColorMuted, fontSize = 10.sp,
+                modifier = if (info.link != null) Modifier.clickable { uriHandler.openUri(info.link) } else Modifier,
+            )
+        }
+    }
+}
+
+@Composable
+fun ProviderRow(label: String, providers: List<TmdbProvider>) {
+    Column(Modifier.padding(bottom = 10.dp)) {
+        Text(label, color = ColorText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            providers.take(6).forEach { p ->
+                val logoUrl = tmdbProviderLogoUrl(p.logo_path)
+                if (logoUrl != null) {
+                    AsyncImage(
+                        model = logoUrl,
+                        contentDescription = p.provider_name,
+                        modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VoteRow(vm: AppViewModel, reviewId: String) {
+    val myVote = vm.myVote(reviewId)
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { vm.setVote(reviewId, VoteType.LIKE) }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            Icon(
+                imageVector = if (myVote == VoteType.LIKE) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                contentDescription = "Curtir", modifier = Modifier.size(15.dp),
+                tint = if (myVote == VoteType.LIKE) ColorAccent else ColorMuted,
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("${vm.likeCount(reviewId)}", color = if (myVote == VoteType.LIKE) ColorAccent else ColorMuted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(6.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { vm.setVote(reviewId, VoteType.DISLIKE) }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            Icon(
+                imageVector = if (myVote == VoteType.DISLIKE) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
+                contentDescription = "Não curtir", modifier = Modifier.size(15.dp),
+                tint = if (myVote == VoteType.DISLIKE) ColorAccent2 else ColorMuted,
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("${vm.dislikeCount(reviewId)}", color = if (myVote == VoteType.DISLIKE) ColorAccent2 else ColorMuted, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+fun ReviewRow(vm: AppViewModel, author: UserProfile, review: Review, onAuthorClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         Avatar(author, size = 36)
         Spacer(Modifier.width(12.dp))
@@ -1102,6 +1938,7 @@ fun ReviewRow(author: UserProfile, review: Review, onAuthorClick: () -> Unit) {
             StarsDisplay(review.rating.toFloat(), size = 13)
             Spacer(Modifier.height(4.dp))
             Text(review.comment, color = ColorText.copy(alpha = 0.9f), fontSize = 13.sp, lineHeight = 18.sp)
+            VoteRow(vm, review.id)
         }
     }
     HorizontalDivider(color = ColorLine)
@@ -1113,11 +1950,31 @@ fun ReviewRow(author: UserProfile, review: Review, onAuthorClick: () -> Unit) {
 
 @Composable
 fun UsersScreen(vm: AppViewModel) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = vm.users.filter { it.name.contains(query, ignoreCase = true) }
+
     LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
         item {
             Text("Perfis", color = ColorAccent, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.padding(bottom = 12.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Buscar perfil pelo nome...", color = ColorMuted) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = ColorMuted) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ColorAccent, unfocusedBorderColor = ColorLine,
+                    focusedContainerColor = ColorSurface2, unfocusedContainerColor = ColorSurface2,
+                    focusedTextColor = ColorText, unfocusedTextColor = ColorText,
+                ),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            )
+            if (query.isNotBlank() && filtered.isEmpty()) {
+                Text("Nenhum perfil encontrado com esse nome.", color = ColorMuted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+            }
         }
-        items(vm.users) { u ->
+        items(filtered) { u ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1204,6 +2061,7 @@ fun ProfileScreen(vm: AppViewModel, userId: String) {
                             }
                             StarsDisplay(r.rating.toFloat(), size = 13)
                             Text(r.comment, color = ColorText.copy(alpha = 0.9f), fontSize = 13.sp, lineHeight = 18.sp)
+                            VoteRow(vm, r.id)
                         }
                     }
                     HorizontalDivider(color = ColorLine)
