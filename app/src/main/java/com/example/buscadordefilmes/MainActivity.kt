@@ -1366,7 +1366,7 @@ fun SearchScreen(vm: AppViewModel) {
                 vm.searchMode = SearchMode.GENRE
                 vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
             }
-            SearchModeChip("Descrição (IA)", vm.searchMode == SearchMode.DESCRIPTION_AI) {
+            SearchModeChip("Descrever (IA)", vm.searchMode == SearchMode.DESCRIPTION_AI, cornerRadius = 6) {
                 vm.searchMode = SearchMode.DESCRIPTION_AI
                 vm.searchResults.clear(); vm.directorInfo = null; vm.aiError = null
             }
@@ -1495,12 +1495,12 @@ fun SearchScreen(vm: AppViewModel) {
 }
 
 @Composable
-fun SearchModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun SearchModeChip(label: String, selected: Boolean, cornerRadius: Int = 20, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(cornerRadius.dp))
             .background(if (selected) ColorAccent else ColorSurface2)
-            .border(1.dp, if (selected) ColorAccent else ColorLine, RoundedCornerShape(20.dp))
+            .border(1.dp, if (selected) ColorAccent else ColorLine, RoundedCornerShape(cornerRadius.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {
